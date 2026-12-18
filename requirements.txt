@@ -1,0 +1,34 @@
+# LLM / agent orchestration
+# Pinned to the 0.x line: the code uses langchain.agents.create_tool_calling_agent /
+# AgentExecutor and langchain.tools.StructuredTool, all removed in langchain 1.x.
+langchain>=0.3,<0.4
+langchain-core>=0.3,<0.4
+langchain-openai>=0.2,<0.4
+langgraph>=0.2,<0.4
+openai
+
+# JSON / text parsing
+json5
+regex
+pydantic
+PyYAML
+
+# Scientific computing
+numpy
+pandas
+scipy
+numba
+matplotlib
+openpyxl
+
+# Document retrieval (RAG over literature)
+# PyPI package is "paper-qa" (import name is paperqa); code targets the 5.x API
+paper-qa>=5,<6
+# PDF reader plugin for paper-qa 5.x. MUST match paper-qa's version — the CalVer
+# releases (2025.12.x / 2026.x) need paperqa.readers.resolve_page_range which does
+# not exist in 5.x, so the plugin version is pinned to the 5.29.1 line.
+paper-qa-pypdf==5.29.1
+
+# Environment + async helpers
+python-dotenv
+nest-asyncio

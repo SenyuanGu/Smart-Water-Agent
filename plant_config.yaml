@@ -1,0 +1,363 @@
+id: plant_multi_basin_bnr
+name: "Multi-basin BNR WWTP"
+location: "TBD"
+
+# SCADA column mapping: model expected name -> raw data column name
+# Generated model column naming rules (from ww_model_generator_excel):
+# airflow mode:  AirFlow_{TankName}   dimensionless aeration factor (0-2)
+# dynamic mode:  KLa_{TankName}       measured KLa (1/h)
+# fixed/do_ctrl: no input column needed
+input_column_mapping:
+  t: t
+  AirFlow_AE1: AirFlow_AE1  # AE1 tank -> BLW01 blower
+  AirFlow_AE2: AirFlow_AE2  # AE2 tank -> BLW02 aerator
+  InflowRate_m3d: Inflow       # qin_mode=dynamic; canonical from xlsx Sensors (raw SCADA: InflowRate)
+
+# Permit limits (regulatory, not in xlsx)
+# Keys are CANONICAL column names defined in ww_model_config*.xlsx -> Sensors.
+# At ingest, tools/load_data renames raw SCADA columns to these canonicals,
+# so the rest of the pipeline can look them up by a stable name.
+permit_limits:
+  effluent_TN_mgL:  15.0    # canonical: effluent_TN   (typical BNR licence)
+  # effluent_NH4_mgL: 5.0   # canonical: effluent_NH4 - not a binding limit for WWTP B
+                            # (TN-based licence assumed in this example). Left out so
+                            # compliance + the strategy-edge warning key off TN, not NH4.
+                            # Re-enable if an NH4 permit applies.
+  effluent_COD_mgL: 100.0   # canonical: effluent_COD
+  effluent_TSS_mgL: 30.0    # canonical: effluent_TSS
+
+# Risk register (operational knowledge, not in xlsx)
+risk_register:
+  - { risk: "Low DO due to aerator failure",     mitigation: "N+1 aerators; raise DO setpoint; check BLW01/BLW02 power" }
+  - { risk: "Clarifier solids loss",             mitigation: "Increase RAS; cut WAS; check FIT401/FIT402" }
+  - { risk: "NH4 excursion under shock load",    mitigation: "Raise DO setpoint; adjust internal recycle; track AIT201/AIT202" }
+  - { risk: "High N2O emissions",                mitigation: "Check aerobic DO distribution; avoid low-DO transients in AE tanks" }
+
+# Diagnose skill: root cause analysis knowledge
+diagnose:
+
+  # Sensor fault patterns: what each sensor looks like when faulty
+  sensor_fault_patterns:
+    AIT101:
+      symptom: "DO reading stuck at 0 or constant value"
+      likely_cause: "Probe fouling or membrane failure"
+      action: "Clean probe; run grab-sample comparison; check BLW01 power"
+    AIT201:
+      symptom: "NH4 reading > 30 mg/L consistently despite normal operation"
+      likely_cause: "Sensor drift, calibration error, or genuine shock load"
+      action: "Verify with grab sample; recalibrate; cross-check AIT202"
+    AIT202:
+      symptom: "NO3 reading negative or > 30 mg/L"
+      likely_cause: "Sensor fouling or electrode failure"
+      action: "Clean electrode; verify with grab sample"
+    AIT301:
+      symptom: "N2O spike > site baseline + 2σ"
+      likely_cause: "Aeration failure, high NH4 load, or low DO transient"
+      action: "Check BLW01; verify AIT101 DO; inspect AIT302 for comparison"
+    FIT401:
+      symptom: "RAS flow reading zero or erratic"
+      likely_cause: "Flow meter fouling or pump failure"
+      action: "Check pump status; inspect meter; compare with FIT402"
+
+  # Effluent violation response flags
+  effluent_violation_flags:
+    high_TN:
+      condition: "Effluent TN > permit"
+      root_causes:
+        - "Insufficient nitrification: check aerobic DO (AIT101), SRT"
+        - "Insufficient denitrification: check anoxic DO < 0.3 mg/L, carbon source"
+        - "RAS carrying excess nitrate: check AIT202, adjust RAS ratio"
+      priority_actions:
+        - "Raise DO setpoint in AE1/AE2/AE3"
+        - "Verify anoxic zone DO near zero"
+        - "Increase SRT if nitrifier washout suspected"
+    high_NH4:
+      condition: "Effluent NH4 > permit"
+      root_causes:
+        - "Low DO in aerobic zone: check AIT101"
+        - "Short SRT causing nitrifier washout"
+        - "High inflow load: check FIT001"
+      priority_actions:
+        - "Raise aeration immediately"
+        - "Reduce WAS temporarily to increase SRT"
+        - "Run prediction with current parameters to assess compliance timeline"
+    high_COD:
+      condition: "Effluent COD > permit"
+      root_causes:
+        - "Low MLSS due to excessive WAS or poor settling"
+        - "Hydraulic shock: high flow flushing solids"
+      priority_actions:
+        - "Check MLSS; reduce WAS"
+        - "Increase RAS to improve clarifier sludge blanket"
+
+  # Trend-based degradation patterns: named co-occurring drifts across channels.
+  # detection splits the window in thirds and computes z = (late_mean - early_mean) / overall_std
+  # plus rel_change = (late_mean - early_mean) / |early_mean|. A pattern matches when every
+  # require_all glob produces at least one column whose |z| >= z_min, rel_change passes
+  # rel_change_min, and direction matches; at least one require_any glob must do the same.
+  # min_samples (optional) skips the pattern if the dataframe has fewer rows.
+  trend_patterns:
+    nitrifier_washout:
+      description: "Progressive nitrification failure — NH/NO2 accumulating, N2 dropping in AE tanks"
+      detection:
+        z_min: 2.0
+        rel_change_min: 0.3
+        min_samples: 60
+        require_all:
+          - { channel_glob: "SAE*_NH",  direction: up }
+          - { channel_glob: "SAE*_NO2", direction: up }
+        require_any:
+          - { channel_glob: "SAE*_N2",  direction: down }
+          - { channel_glob: "SAE*_O",   direction: up }
+      root_causes:
+        - "SRT too low → nitrifiers washing out"
+        - "DO insufficient in aerobic zone over recent days"
+        - "Toxic shock / pH excursion upstream"
+      priority_actions:
+        - "Raise DO setpoint in AE1/AE2 (check AIT101)"
+        - "Increase SRT by reducing WAS"
+        - "Inspect upstream for shock load / pH events"
+      default_next_action: tune_full
+
+    # Canonical-SCADA variant on the renamed sensor columns the pipeline serves
+    # to diagnose (effluent_NH4 / DO_AE* / Inflow). This is a DETECTOR only: it
+    # flags that effluent NH4 is rising while aerobic DO and/or influent flow are
+    # co-moving. It deliberately does NOT assert a causal ordering — root_causes
+    # below are an UNORDERED candidate list; the diagnose LLM builds the causal
+    # chain (root → mechanism → symptom) from the window_change digest.
+    nitrification_failure:
+      description: "Effluent NH4 rising with co-moving aerobic DO / influent-flow change over the window — possible nitrification failure (causes to be ranked by the model)"
+      detection:
+        z_min: 1.5
+        rel_change_min: 0.2
+        min_samples: 60
+        require_all:
+          - { channel_glob: "effluent_NH4", direction: up }
+        require_any:
+          - { channel_glob: "DO_AE*", direction: down }
+          - { channel_glob: "Inflow",  direction: up }
+      root_causes:
+        - "Influent flow / load change over the window (see Inflow channel)"
+        - "Aerobic DO change over the window (DO_AE*; AE2 typically most exposed)"
+        - "SRT possibly marginal for the prevailing load"
+      priority_actions:
+        - "Raise aerobic DO to match load (AE2 most exposed); consider feed-forward on influent flow (FIT001)"
+        - "Reduce WAS to lift SRT if DO correction alone is insufficient"
+      default_next_action: tune_aeration
+
+  # Step-by-step debug checklist per symptom
+  debug_checklist:
+    high_effluent_TN:
+      - "Step 1: Check AIT201 NH4 — if > 5 mg/L, nitrification is incomplete → raise DO"
+      - "Step 2: Check AIT202 NO3 — if > 15 mg/L, denitrification is incomplete → check anoxic DO"
+      - "Step 3: Check SRT via WAS flow FIT403 — if SRT < 8d, nitrifiers may be washing out"
+      - "Step 4: Run prediction tool with current settings and verify compliance trajectory"
+    low_DO_aerobic:
+      - "Step 1: Check BLW01 / BLW02 power readings — aerator running?"
+      - "Step 2: Check inflow FIT001 — high flow increases oxygen demand"
+      - "Step 3: Check MLSS — high solids concentration increases oxygen demand"
+      - "Step 4: If aerator OK, raise AirFlow setpoint via realtime_aeration_control"
+    n2o_spike:
+      - "Step 1: Check AIT301 and AIT302 — which zone is affected?"
+      - "Step 2: Check aerobic DO AIT101 — low DO (0.5–1.0 mg/L) promotes N2O via AOB denitrification"
+      - "Step 3: Check NH4 AIT201 — high NH4 combined with low DO is the primary N2O driver"
+      - "Step 4: Run analyze_n2o_sources to identify dominant pathway"
+      - "Step 5: Raise DO setpoint in affected AE tank to suppress N2O"
+
+# System optimisation skill: performance improvement knowledge
+optimisation:
+
+  # Aeration control strategy guide
+  aeration_control_modes:
+    always_on:
+      description: "Fixed aeration factor, baseline reference"
+      best_for: "Establishing baseline; simple stable conditions"
+      energy_impact: "Highest energy; no adaptation to load variation"
+    do_setpoint:
+      description: "PID control targeting DO concentration in aerobic zone"
+      best_for: "Stable loads; primary energy saving mode"
+      recommended_setpoints: { AE1: "1.5-2.0 mg/L", AE2: "1.5-2.0 mg/L", AE3: "1.8-2.2 mg/L" }
+      # Lowest DO setpoint the optimise skill will trial in its full-range sweep.
+      # Default 0.8 (relaxed nitrification floor); below this nitrification is
+      # DO-limited and N2O rises, so lower only if the model's low-DO N2O behaviour
+      # is trusted. Read by OptimiseSkill._resolve_do_floor.
+      min_setpoint: 0.8
+      energy_impact: "15-25% reduction vs always_on typical"
+    nh4_based:
+      description: "PID control driven by effluent NH4 concentration"
+      best_for: "Variable loads; maximises nitrogen removal efficiency"
+      recommended_setpoints: { r2: "5-8 mg/L NH4", r3: "3-5 mg/L NH4" }
+      energy_impact: "20-35% reduction vs always_on typical; higher N2O risk at low DO"
+    intermittent:
+      description: "On/off cycling to create alternating aerobic/anoxic conditions"
+      best_for: "Simultaneous nitrification-denitrification; low TN targets"
+      recommended_params: { duty_cycle: "0.5-0.7", cycle_period: "4-8 h" }
+      energy_impact: "30-50% reduction vs always_on; requires careful tuning to avoid NH4 excursion"
+
+  # SRT optimisation guidance
+  srt_guidance:
+    range_days: "8-12"
+    too_low_risk: "Nitrifier washout → high effluent NH4"
+    too_high_risk: "Excess sludge production; higher energy for mixing and pumping"
+    recommended_sequence:
+      - "Establish baseline at SRT=10d"
+      - "Test SRT=8, 10, 12, 15d with best aeration strategy"
+      - "Select SRT that maintains nitrification with minimum WAS energy"
+
+  # RAS optimisation guidance
+  ras_guidance:
+    range_ratio: "0.5-2.0"
+    too_low_risk: "Sludge blanket rises in clarifier → solids loss in effluent"
+    too_high_risk: "Dilutes MLSS; increases hydraulic load on anoxic zone"
+    recommended_sequence:
+      - "Test RAS = 0.5, 0.8, 1.0, 1.5, 2.0 with best aeration strategy"
+      - "Monitor MLSS and settling; target sludge blanket < 1.5m"
+
+  # Energy minimisation strategy
+  energy_minimisation:
+    priority_order:
+      - "1. Aeration control (fastest response, largest impact: 60-70% of total energy)"
+      - "2. RAS pump optimisation (10-15% of total energy)"
+      - "3. SRT adjustment (indirect: affects MLSS and WAS pumping)"
+    key_metrics:
+      - "Total energy kWh/d vs baseline"
+      - "Aeration energy % (target: reduce without NH4 excursion)"
+      - "Pump energy % (RAS + WAS + influent)"
+
+  # Carbon footprint reduction strategy
+  carbon_footprint_scope:
+    scope1_n2o_reduction:
+      # N2O is quantified directly by the model (calculate_carbon_footprint /
+      # analyze_n2o_sources; it shows up in process GHG), so let the NUMBERS drive
+      # the DO trade-off — there is no fixed DO floor. Do NOT pre-emptively raise
+      # aeration for N2O when the computed N2O / process GHG is not actually
+      # elevated; higher DO just costs energy. (Removed the hard "DO > 1.5" floor,
+      # which forced the optimiser to over-aerate against the energy objective.)
+      - "N2O risk rises at very low DO (~0.3-1.0 mg/L AOB-denitrification hotspot) — treat as a SOFT caution weighed against the computed N2O, not a hard DO floor"
+      - "Only raise DO for N2O if the model's N2O / process GHG is actually elevated or trending up; otherwise prefer the lower-energy (lower-DO) option"
+      - "Use do_setpoint control rather than intermittent if N2O is a MEASURED concern"
+    scope1_ch4_reduction:
+      - "CH4 primarily from sludge handling (anaerobic digesters) — not directly controllable via aeration"
+    scope2_electricity_reduction:
+      - "Follow energy_minimisation priority order above"
+      - "Electricity dominates total GHG (scope2_percent typically 60-80%)"
+
+  # Recommended optimisation workflow
+  recommended_workflow:
+    - "Step 1: Load data → anomaly_clean → prediction (baseline)"
+    - "Step 2: Test ≥3 aeration modes × ≥3 setpoints each via realtime_aeration_control"
+    - "Step 3: For best aeration mode, test ≥5 RAS values via set_ras_control + realtime_aeration_control"
+    - "Step 4: For best aeration+RAS, test ≥5 SRT values via set_srt_control + realtime_aeration_control"
+    - "Step 5: Final validation — run 40-day simulation with optimal combination"
+    - "Step 6: calculate_carbon_footprint + analyze_n2o_sources on final result"
+
+# Model generator config
+model_config:
+  xlsx_path: "wwtp_b_model/ww_model_config_wwtp_b.xlsx"
+  generator_path: "ww_model_generator_excel.py"
+
+# ==========================================================================
+# Calibration configuration (WWTP B). Declaring calibration_plan here
+# OVERRIDES the localise built-in default (xlsx Sensors "Fit Method") entirely.
+# Staged order: DO (trajectory) -> Nitrogen (spatial grab-sample profile)
+# -> N2O (trajectory). Each stage is persisted before the next.
+# ==========================================================================
+calibration_bounds:
+  # Only AE2 has a DO probe, so AE1 KLa is unconstrained by data -> pin k_ae1
+  # near its xlsx default so the DO stage cannot drift it; k_ae2 fits DO@AE2.
+  k_ae1: [7.9, 8.1]
+  k_ae2: [0.5, 30.0]
+  # AOB max growth rate - widened above the literature default (0.3-1.5).
+  uAOB: [0.8, 2.2]
+  # NOB max growth must not exceed AOB's; keep the physical cap.
+  uNOB: [0.3, 1.5]
+  # Heterotroph O2 half-saturation = the O2 switch on aerobic denitrification
+  # (nitrate_nitrite_ho family). Bound kept near the ASM literature range.
+  K_HO: [0.1, 1.0]
+  # N2O->N2 heterotrophic reduction factor. Lower bound widened below the
+  # literature 0.10 because K_HS5 is fixed low (see kinetic_overrides).
+  etag5: [0.005, 0.7]
+
+calibration_plan:
+  - stage: DO
+    families: [oxygen_transfer]
+    # TRAJECTORY match (point-by-point) of the AE2 DO probe: sim S{AE2}_O(t) vs
+    # measured DO_AE2 series. First 2 days skipped as integrator warm-up.
+    target_trajectories:
+      oxygen_transfer: [DO@AE2]
+    trajectory_warmup_days: 2
+  - stage: Nitrogen
+    families: [AOB_kinetics, nitrate_nitrite_ho]
+    # Match simulated per-reactor time-mean of S{reactor}_{var} to the grab-sample
+    # profile (calibration_sampling). AOB drives the NH profile; the
+    # nitrate_nitrite_ho family (uNOB + K_NOBNO2 + etag2 + etag3 + K_HO) drives NO3
+    # AND NO2 jointly. K_HO (O2 switch on heterotroph denitrification) sets the
+    # oxidised-N pool level so etag2/etag3 control the NO2/NO3 split.
+    # KLa + AOB held fixed once settled.
+    target_profiles:
+      AOB_kinetics: [NH]
+      nitrate_nitrite_ho: [NO3, NO2]
+  - stage: N2O
+    families: [n2o]
+    # TRAJECTORY match of the AE2 N2O probe (N2O_AE2); all N kinetics held fixed.
+    # Points above trajectory_spike_cap are masked as sensor spikes.
+    # First 2 days skipped as warm-up.
+    target_trajectories:
+      n2o: [N2O@AE2]
+    trajectory_spike_cap: 0.4
+    trajectory_warmup_days: 2
+
+# Grab-sample spatial profile (one value per reactor, order = REACTOR_NAMES).
+# ILLUSTRATIVE values (not real grab samples). CL1 (clarifier) not sampled ->
+# null (masked). Nitrogen stage aligns the simulated per-reactor time-mean to these.
+calibration_sampling:
+  reactor_order: [AX1, AE1, AE2, CL1]
+  NH:  [10.0, 2.5, 1.0, null]
+  NO3: [0.3, 4.0, 5.0, null]
+  NO2: [0.10, 0.8, 0.6, null]
+
+# ==========================================================================
+# MODELLING NOTES (general, apply to this 4-reactor layout)
+#  * Keep K_AOB2O <= K_AOB1O: if the 2nd AOB step (NH2OH->NO) is more
+#    O2-limited than the 1st, NH2OH accumulates unrealistically and distorts
+#    the NN-pathway N2O and the N balance.
+#  * N2O in AE2 is a small residual of two large fluxes (AOB production vs
+#    heterotrophic N2O->N2 reduction, rho13). A large K_HS5 makes the sink
+#    scale with load in step with production and flattens the diurnal N2O
+#    signal; a small fixed K_HS5 restores the day/night contrast.
+#  * AE1 + AE2 behave as ~one hydraulic tank (high AE2->AE1 MLR ratio).
+#    CL1 is a terminal settler that feeds nothing back to the reactors.
+# ==========================================================================
+# Calibrated kinetic parameter overrides
+# Written by tools/calibration.calibrate_kinetics(persist=True). Merged into
+# bundle.get_params() between xlsx defaults and runtime extra_overrides:
+# defaults (xlsx) < kinetic_overrides (here) < extra_overrides (caller)
+# Hand-editing is supported but the next persist=True calibration will rewrite
+# this block (comments INSIDE the block are not preserved).
+kinetic_overrides:    # ILLUSTRATIVE example values (not calibrated to any real plant)
+  k_ae1: 8.0
+  k_ae2: 5.0
+  uAOB: 1.5
+  bAOB: 0.1
+  YAOB: 0.15
+  K_AOBNH: 1.0
+  K_AOB1O: 0.5
+  K_AOB2O: 0.5
+  K_AOBNH2OH: 0.01
+  uNOB: 0.6
+  K_NOBNO2: 0.1
+  etag2: 0.2
+  etag3: 0.1
+  etaAOBNN: 1.0
+  etaAOBND: 0.1
+  K_AOBNDO: 0.2
+  K_AOBNNNO: 0.05
+  K_HN2O: 0.02
+  etag5: 0.05
+  K_HO: 0.5
+  K_HS5: 5.0
+  K_AOBNO2: 1.5
+metadata:
+  source: "SCADA tag mapping + operator knowledge"
+  last_updated: "2024-01-01"
+  note: "Plant identity, dimensions, parameters and data are illustrative/anonymised."

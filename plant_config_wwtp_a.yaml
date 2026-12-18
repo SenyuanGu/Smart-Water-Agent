@@ -1,0 +1,132 @@
+id: plant_wwtp_a
+name: "WWTP A STP (12-reactor)"
+location: "TBD"
+
+# SCADA column mapping: model-expected column name -> raw data column name
+# Model requires (required_input_cols):
+#   InflowRate_m3d, AirFlow_AE1/AE2/AE3, AirFlow_REAR
+# Note: _adapt_input only renames, it does not convert units. SCADA InflowRate is in L/s,
+# the model wants m³/d, so the driver script pre-adds a column InflowRate_m3d = InflowRate * 86.4,
+# which is mapped directly here.
+input_column_mapping:
+  t: t
+  InflowRate_m3d: InflowRate_m3d
+  AirFlow_AE1: AirFlow_AE1
+  AirFlow_AE2: AirFlow_AE2
+  AirFlow_AE3: AirFlow_AE3
+  AirFlow_REAR: AirFlow_REAR
+
+# Discharge permit (can be adjusted later to the actual licence)
+permit_limits:
+  effluent_TN_mgL:  15.0
+  effluent_NH4_mgL: 5.0
+
+# Model generator configuration: points to the isolated WWTP A config + shared generator
+model_config:
+  xlsx_path: "wwtp_a_model/ww_model_config_wwtp_a.xlsx"
+  generator_path: "ww_model_generator_excel.py"
+
+# Calibration search bounds (override the literature default bounds in tools/calibration.py during calibrate)
+# Airflow exponent n=1.0 (linear, see Tanks.Airflow Exp). KLa = k·DT·Q, so for the same KLa
+# a tank with lower airflow has a larger k (k_ref ~ 10/Q_mean per tank).
+# Bounds are set around each tank's own magnitude (the k_ae3<=k_ae1 rule from n=0.5 no longer applies);
+# AE3 is now included in the DO objective (see calibration_plan), so it is constrained by data and will not drift.
+calibration_bounds:
+  k_ae1:  [0.001, 0.03]
+  k_ae2:  [0.001, 0.04]
+  k_ae3:  [0.001, 0.05]
+  k_rear: [0.005, 0.1]
+  # NO3 stage: uNOB production + etag2 denitrification.
+  # PHYSICAL CONSTRAINT: NOB max growth must not exceed AOB's, so the uNOB upper
+  # bound should equal uAOB. The runner passes this cap dynamically via
+  # bounds_overrides; keep this static value in sync with kinetic_overrides.uAOB.
+  uNOB:   [0.5, 1.5]
+  etag2:  [0.05, 0.6]
+  # NO3+NO2 stage (nitrate_nitrite family): K_NOBNO2 = NOB affinity for NO2
+  # (lower => NOB suppresses NO2 harder); etag3 = NO2->NO denitrification (rho11).
+  K_NOBNO2: [0.05, 0.5]
+  etag3:    [0.05, 0.5]
+
+# Staged calibration workflow (WWTP A-specific; other plants may differ -> define in their own yaml)
+# Order: DO first (oxygen transfer/KLa) -> then nitrogen (NH4/NO3) against grab-sample means -> finally N2O.
+# Each stage is calibrated and persisted before moving on, so later stages see the parameters tuned earlier.
+# N2O uses trajectory matching (unlike the mean-based method) and is enabled as stage 3 once wired in.
+calibration_plan:
+  - stage: DO
+    families: [oxygen_transfer]
+    # TRAJECTORY match (point-by-point) of the per-tank DO probes Cell 1/2/3 ->
+    # AE1/AE2/AE3 (sim SAE*_O(t) vs measured DO series). AE3 must be in the
+    # objective or its k_ae3 is unconstrained and runs to the bound. First 2 days
+    # skipped as integrator warm-up.
+    target_trajectories:
+      oxygen_transfer: [DO@AE1, DO@AE2, DO@AE3]
+    trajectory_warmup_days: 2
+  - stage: Nitrogen
+    families: [AOB_kinetics, nitrate_nitrite]
+    # Match simulated per-reactor time-mean of S{reactor}_{var} to the grab-sample
+    # profile. AOB drives the NH profile (fixed once NH fits). The nitrate_nitrite
+    # family (uNOB + K_NOBNO2 + etag2 + etag3) drives NO3 AND NO2 jointly: NO2 pins
+    # NOB speed (sim over-accumulates NO2 in the aerobic zone when NOB too slow),
+    # NO3 balances NOB production vs etag2/etag3 denitrification removal. KLa and
+    # AOB are held fixed (already calibrated). NO3 and NO2 last 3 reactors
+    # (PAX/REAR, post-anoxic) are masked in calibration_sampling.
+    target_profiles:
+      AOB_kinetics: [NH]
+      nitrate_nitrite: [NO3, NO2]
+  - stage: N2O
+    families: [n2o]
+    # TRAJECTORY match (point-by-point), not means: N2O is too dynamic for a
+    # time-mean. Match simulated S{tank}_N2O(t) to the two aerobic probes. All N
+    # kinetics held fixed. Sensor spikes (> trajectory_spike_cap) masked as un-modelable
+    # transients; first 2 days skipped as integrator warm-up. Params (n2o family):
+    # etaAOBNN, etaAOBND, K_AOBNDO, K_AOBNNNO, K_HN2O, etag5 (etag4 left at default).
+    target_trajectories:
+      n2o: [N2O@AE1, N2O@AE3]
+    trajectory_spike_cap: 0.10
+    trajectory_warmup_days: 2
+
+# Spatial grab-sample profile (one value per reactor, order = REACTOR_NAMES)
+# ILLUSTRATIVE values (not real grab samples). Used for Nitrogen calibration:
+# aligns the simulated time-averaged profile of each reactor to these values.
+calibration_sampling:
+  reactor_order: [AN1, AN2, AX1, AX2, SWING, AE1, AE2, AE3, DEAR, PAX1, PAX2, REAR]
+  # Per-variable normalization of the profile objective term. Default = true
+  # (divide each var's residuals by max|sample| so all vars weigh comparably).
+  # NO2 is set false: its values are small (~0.1), so normalizing would inflate
+  # its error and let NO2 dominate the objective.
+  normalize:
+    NO2: false
+  NH:  [22.0, 18.0, 4.0, 3.5, 3.0, 2.0, 0.5, 0.05, 0.05, 0.1, 0.1, 0.05]
+  # PAX1/PAX2/REAR (last 3) masked: post-anoxic zone excluded from the NO3/NO2 fit.
+  NO3: [0.05, 0.05, 3.0, 2.5, 2.0, 3.0, 4.5, 5.0, 5.0, null, null, null]
+  NO2: [0.03, 0.03, 0.08, 0.07, 0.07, 0.12, 0.10, 0.05, 0.05, null, null, null]
+
+# Calibrated kinetic overrides (written here by localise calibrate=True persist)
+kinetic_overrides:    # ILLUSTRATIVE example values (not calibrated to any real plant)
+  uAOB: 1.5
+  bAOB: 0.08
+  YAOB: 0.12
+  K_AOBNH: 0.5
+  K_AOB1O: 0.3
+  K_AOB2O: 0.3
+  uNOB: 1.2
+  bNOB: 0.04
+  YNOB: 0.05
+  K_NOBO: 0.3
+  K_NOBNO2: 0.08
+  k_ae1: 0.006
+  k_ae2: 0.007
+  k_ae3: 0.005
+  k_rear: 0.01
+  etag2: 0.2
+  etag3: 0.25
+  etaAOBNN: 0.6
+  etaAOBND: 0.005
+  K_AOBNDO: 0.1
+  K_AOBNNNO: 0.01
+  K_HN2O: 0.05
+  etag5: 0.5
+metadata:
+  source: "illustrative 12-reactor configuration; see wwtp_a_model/README.md"
+  last_updated: "2024-01-01"
+  note: "Plant identity, dimensions, parameters and data are illustrative/anonymised."
